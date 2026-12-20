@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { ThreeMFLoader } from 'three/examples/jsm/loaders/3MFLoader.js';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { ChevronDown, ExternalLink } from 'lucide-react';
 import { Modal } from './Modal.js';
@@ -46,7 +48,7 @@ function ThreeViewer({ asset }: { asset: AssetOut }) {
 
     async function init() {
       try {
-        // Fetch STL with auth token
+        // Fetch model file with auth token
         const fileUrl = api.assets.fileUrl(asset);
         const resp = await fetch(fileUrl);
         if (!resp.ok) throw new Error(`Failed to load file: ${resp.status}`);
@@ -66,14 +68,47 @@ function ThreeViewer({ asset }: { asset: AssetOut }) {
 
         const camera = new THREE.PerspectiveCamera(35, w / h, 0.001, 1000000);
 
-        // Load geometry
-        const loader = new STLLoader();
-        const geometry = loader.parse(buffer);
-        geometry.computeVertexNormals();
-        geometry.center();
-        geometry.computeBoundingSphere();
+        const material = new THREE.MeshPhongMaterial({
+          color: 0x4a9eff,
+          specular: 0x222222,
+          shininess: 30,
+        });
 
-        const sphere = geometry.boundingSphere!;
+        // Load model, dispatching on extension. 3MF is a ZIP archive of XML
+        // and OBJ is plain text; neither is STL. STLLoader would misdetect them
+        // as binary STL, read a garbage triangle count at byte 80 and try to
+        // allocate an enormous vertex buffer ("Out of memory"), so each format
+        // must go through its own loader.
+        const ext = getExt(asset.filename);
+        let object: THREE.Object3D;
+        if (ext === '.3mf') {
+          object = new ThreeMFLoader().parse(buffer);
+        } else if (ext === '.obj') {
+          object = new OBJLoader().parse(new TextDecoder().decode(buffer));
+        } else {
+          const geometry = new STLLoader().parse(buffer);
+          geometry.computeVertexNormals();
+          object = new THREE.Mesh(geometry, material);
+        }
+
+        // Use a consistent material for all formats.
+        object.traverse((child) => {
+          if (child instanceof THREE.Mesh && child.material !== material) {
+            const old = child.material as THREE.Material | THREE.Material[];
+            (Array.isArray(old) ? old : [old]).forEach((m) => m.dispose());
+            if (!child.geometry.attributes.normal) child.geometry.computeVertexNormals();
+            child.material = material;
+          }
+        });
+
+        // Center the content at the origin and size camera/grid from its bounds.
+        const box = new THREE.Box3().setFromObject(object);
+        if (box.isEmpty()) throw new Error('Model contains no geometry');
+        const center = box.getCenter(new THREE.Vector3());
+        object.position.sub(center);
+        box.translate(center.negate());
+        const sphere = box.getBoundingSphere(new THREE.Sphere());
+
         const dist = sphere.radius * 3.5;
         camera.position.set(dist, dist * 0.75, dist);
         camera.near = dist * 0.001;
@@ -81,13 +116,7 @@ function ThreeViewer({ asset }: { asset: AssetOut }) {
         camera.updateProjectionMatrix();
         camera.lookAt(0, 0, 0);
 
-        const material = new THREE.MeshPhongMaterial({
-          color: 0x4a9eff,
-          specular: 0x222222,
-          shininess: 30,
-        });
-
-        scene.add(new THREE.Mesh(geometry, material));
+        scene.add(object);
 
         // Grid helper
         const gridSize = sphere.radius * 4;
